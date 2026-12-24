@@ -1,14 +1,13 @@
-
 package com.jarvis.assistant
 
 import android.app.Activity
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.Manifest
 import android.net.Uri
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.RecognitionListener
@@ -17,18 +16,27 @@ import android.widget.*
 import android.graphics.Color
 import android.view.Gravity
 import java.util.Locale
-import java.text.SimpleDateFormat
-import java.util.Date
 
 class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     private lateinit var tts: TextToSpeech
     private var recognizer: SpeechRecognizer? = null
+
     private lateinit var status: TextView
     private lateinit var answer: TextView
     private lateinit var mic: Button
 
-    private var languageCode = "bn-IN"
+    private val handler = Handler(Looper.getMainLooper())
+
+    private var stage = "idle"
+    private var phoneNumber = ""
+    private var messageText = ""
+    private var ready = false
+    private var isListening = false
+
+    private val prefs by lazy {
+        getSharedPreferences("jarvis_settings", MODE_PRIVATE)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -62,11 +70,15 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
         mic = Button(this)
         mic.text = "🎙 TALK TO JARVIS"
-        mic.setOnClickListener { startListening() }
+        mic.setOnClickListener {
+            if (ready) startListening()
+        }
 
         val stop = Button(this)
         stop.text = "STOP"
         stop.setOnClickListener {
+            stage = "idle"
+            isListening = false
             recognizer?.cancel()
             tts.stop()
             status.text = "Stopped"
@@ -83,41 +95,69 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
     override fun onInit(result: Int) {
         if (result == TextToSpeech.SUCCESS) {
-            tts.language = Locale("bn", "IN")
-            speak("নমস্কার! আমি জার্ভিস।")
+            val languageResult = tts.setLanguage(Locale("bn", "IN"))
+
+            ready = languageResult != TextToSpeech.LANG_MISSING_DATA &&
+                    languageResult != TextToSpeech.LANG_NOT_SUPPORTED
+
+            if (ready) {
+                speak("নমস্কার! আমি জার্ভিস। কী করতে হবে বলো।")
+            } else {
+                status.text = "Text to speech language unavailable"
+            }
         }
     }
 
-    private fun speak(message: String) {
-        answer.text = message
-        tts.speak(message, TextToSpeech.QUEUE_FLUSH, null, "JARVIS")
-    }
+    private fun speak(text: String, listenAfter: Boolean = true) {
+        answer.text = text
+        status.text = "JARVIS Speaking"
 
-    private fun internetAvailable(): Boolean {
-        val cm = getSystemService(CONNECTIVITY_SERVICE)
-                as ConnectivityManager
-        val network = cm.activeNetwork ?: return false
-        val capabilities = cm.getNetworkCapabilities(network)
-                ?: return false
+        tts.setOnUtteranceProgressListener(
+            object : android.speech.tts.UtteranceProgressListener() {
 
-        return capabilities.hasCapability(
-            NetworkCapabilities.NET_CAPABILITY_INTERNET
-        ) && capabilities.hasCapability(
-            NetworkCapabilities.NET_CAPABILITY_VALIDATED
+                override fun onStart(id: String?) {}
+
+                override fun onDone(id: String?) {
+                    if (listenAfter) {
+                        handler.postDelayed({
+                            if (!isFinishing && stage != "idle") {
+                                startListening()
+                            }
+                        }, 500)
+                    } else {
+                        status.text = "JARVIS Ready"
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(id: String?) {
+                    status.text = "Speech error"
+                }
+            }
+        )
+
+        tts.speak(
+            text,
+            TextToSpeech.QUEUE_FLUSH,
+            null,
+            "JARVIS_${System.currentTimeMillis()}"
         )
     }
 
     private fun startListening() {
+
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED) {
+
             requestPermissions(
-                arrayOf(Manifest.permission.RECORD_AUDIO), 101
+                arrayOf(Manifest.permission.RECORD_AUDIO),
+                101
             )
             return
         }
 
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            speak("ভয়েস সার্ভিস পাওয়া যাচ্ছে না।")
+            speak("ভয়েস সার্ভিস পাওয়া যাচ্ছে না।", false)
             return
         }
 
@@ -127,6 +167,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         recognizer?.setRecognitionListener(object : RecognitionListener {
 
             override fun onReadyForSpeech(params: Bundle?) {
+                isListening = true
                 status.text = "Listening..."
             }
 
@@ -135,19 +176,29 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
             override fun onBufferReceived(buffer: ByteArray?) {}
 
             override fun onEndOfSpeech() {
+                isListening = false
                 status.text = "Processing..."
             }
 
             override fun onError(error: Int) {
-                status.text = "Try Again"
-                speak("আবার বলো, আমি শুনতে পাইনি।")
+                isListening = false
+                status.text = "Try again"
+                handler.postDelayed({
+                    if (stage != "idle") {
+                        speak("আবার বলো, আমি শুনছি।")
+                    }
+                }, 300)
             }
 
             override fun onResults(results: Bundle?) {
+                isListening = false
+
                 val words = results?.getStringArrayList(
                     SpeechRecognizer.RESULTS_RECOGNITION
                 )
-                val command = words?.firstOrNull() ?: ""
+
+                val command = words?.firstOrNull()?.trim() ?: ""
+
                 answer.text = "You: $command"
                 handleCommand(command)
             }
@@ -157,102 +208,203 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
         })
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+
         intent.putExtra(
             RecognizerIntent.EXTRA_LANGUAGE_MODEL,
             RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
         )
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageCode)
+
         intent.putExtra(
-            RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, languageCode
+            RecognizerIntent.EXTRA_LANGUAGE,
+            "bn-IN"
         )
-        intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+
+        intent.putExtra(
+            RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE,
+            "bn-IN"
+        )
+
+        intent.putExtra(
+            RecognizerIntent.EXTRA_PARTIAL_RESULTS,
+            false
+        )
 
         recognizer?.startListening(intent)
     }
 
-    private fun openApp(packageName: String, name: String) {
-        val launch = packageManager.getLaunchIntentForPackage(packageName)
-        if (launch != null) {
-            startActivity(launch)
-            speak("$name খুলছি")
-        } else {
-            speak("$name পাওয়া যায়নি")
-        }
-    }
-
     private fun handleCommand(original: String) {
+
         val cmd = original.lowercase(Locale.ROOT).trim()
-        status.text = "JARVIS Active"
+
+        when (stage) {
+
+            "recipient" -> {
+                val digits = cmd.filter { it.isDigit() }
+
+                if (digits.length < 10) {
+                    speak("দশ সংখ্যার ফোন নম্বরটা আবার বলো।")
+                    return
+                }
+
+                phoneNumber = digits.takeLast(10)
+                stage = "message"
+
+                speak("ঠিক আছে। এবার কী মেসেজ পাঠাব?")
+                return
+            }
+
+            "message" -> {
+                messageText = original.trim()
+
+                if (messageText.isBlank()) {
+                    speak("মেসেজটা আবার বলো।")
+                    return
+                }
+
+                stage = "confirm"
+
+                speak(
+                    "তুমি এই মেসেজটি পাঠাতে চাও: $messageText । " +
+                    "পাঠাতে চাইলে বলো, হ্যাঁ পাঠাও।"
+                )
+                return
+            }
+
+            "confirm" -> {
+
+                val yes =
+                    cmd.contains("হ্যাঁ") ||
+                    cmd.contains("পাঠাও") ||
+                    cmd.contains("পাঠান") ||
+                    cmd.contains("yes") ||
+                    cmd.contains("send")
+
+                val no =
+                    cmd.contains("না") ||
+                    cmd.contains("cancel") ||
+                    cmd.contains("বাদ")
+
+                if (no) {
+                    stage = "idle"
+                    speak("ঠিক আছে, মেসেজ পাঠানো বাতিল করলাম।")
+                    return
+                }
+
+                if (!yes) {
+                    speak("পাঠাতে হলে হ্যাঁ পাঠাও বলো, না হলে না বলো।")
+                    return
+                }
+
+                sendWhatsAppMessage()
+                return
+            }
+        }
 
         when {
             cmd.contains("whatsapp") ||
             cmd.contains("হোয়াটসঅ্যাপ") ||
             cmd.contains("হোয়াটসঅ্যাপ") ||
-            cmd.contains("व्हाट्सएप") ->
-                openApp("com.whatsapp", "WhatsApp")
+            cmd.contains("व्हाट्सएप") -> {
 
-            cmd.contains("youtube") ||
-            cmd.contains("ইউটিউব") ||
-            cmd.contains("यूट्यूब") ->
-                openApp("com.google.android.youtube", "YouTube")
-
-            cmd.contains("chrome") ||
-            cmd.contains("ক্রোম") ->
-                openApp("com.android.chrome", "Chrome")
-
-            cmd.contains("camera") ||
-            cmd.contains("ক্যামেরা") ->
-                startActivity(Intent("android.media.action.IMAGE_CAPTURE"))
-
-            cmd.contains("settings") ||
-            cmd.contains("সেটিংস") ->
-                startActivity(Intent(android.provider.Settings.ACTION_SETTINGS))
-
-            cmd.contains("time") ||
-            cmd.contains("সময়") ||
-            cmd.contains("সময়") ||
-            cmd.contains("কয়টা") ||
-            cmd.contains("কয়টা") ||
-            cmd.contains("बजे") ||
-            cmd.contains("समय") -> {
-                val time = SimpleDateFormat(
-                    "hh:mm a", Locale.getDefault()
-                ).format(Date())
-                speak("এখন সময় $time")
+                stage = "recipient"
+                speak("কাকে মেসেজ পাঠাবে? তার দশ সংখ্যার ফোন নম্বর বলো।")
             }
 
-            cmd.contains("internet") ||
-            cmd.contains("ইন্টারনেট") ||
-            cmd.contains("नेट") -> {
-                if (internetAvailable()) {
-                    speak("ইন্টারনেট চালু আছে।")
-                } else {
-                    speak("আমি কিছু দেখতে পারছি না। ইন্টারনেটটা একটু অন করে দাও না।")
-                }
+            cmd.contains("youtube") ||
+            cmd.contains("ইউটিউব") -> {
+                openApp("com.google.android.youtube", "YouTube")
+            }
+
+            cmd.contains("chrome") ||
+            cmd.contains("ক্রোম") -> {
+                openApp("com.android.chrome", "Chrome")
+            }
+
+            cmd.contains("camera") ||
+            cmd.contains("ক্যামেরা") -> {
+                startActivity(
+                    Intent("android.media.action.IMAGE_CAPTURE")
+                )
+                speak("ক্যামেরা খুলছি।", false)
+            }
+
+            cmd.contains("settings") ||
+            cmd.contains("সেটিংস") -> {
+                startActivity(
+                    Intent(android.provider.Settings.ACTION_SETTINGS)
+                )
+                speak("সেটিংস খুলছি।", false)
             }
 
             cmd.contains("hello") ||
-            cmd.contains("হ্যালো") ||
-            cmd.contains("नमस्ते") ->
-                speak("হ্যালো! আমি JARVIS। কী সাহায্য করতে পারি?")
+            cmd.contains("হ্যালো") -> {
+                stage = "idle"
+                speak("হ্যালো! বলো, কী সাহায্য করতে পারি?")
+            }
 
             cmd.contains("stop") ||
             cmd.contains("বন্ধ") -> {
+                stage = "idle"
                 tts.stop()
                 status.text = "Stopped"
             }
 
             else -> {
-                if (!internetAvailable()) {
-                    speak("আমি কিছু দেখতে পারছি না। ইন্টারনেটটা একটু অন করে দাও না।")
-                } else {
-                    speak("ইন্টারনেট চালু আছে, কিন্তু AI Brain এখনো সংযুক্ত করা হয়নি।")
-                }
+                stage = "idle"
+                speak(
+                    "এই কমান্ডটি এখনো আমার মধ্যে যোগ করা হয়নি।",
+                    false
+                )
             }
         }
     }
 
+    private fun sendWhatsAppMessage() {
+
+        val fullNumber = "91$phoneNumber"
+
+        // Arm the accessibility service only after spoken confirmation.
+        prefs.edit()
+            .putBoolean("send_armed", true)
+            .apply()
+
+        stage = "idle"
+
+        val url = "https://wa.me/$fullNumber?text=${Uri.encode(messageText)}"
+
+        try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            startActivity(intent)
+
+            speak(
+                "WhatsApp খুলছি। মেসেজ পাঠানোর চেষ্টা করছি।",
+                false
+            )
+
+        } catch (e: Exception) {
+            prefs.edit()
+                .putBoolean("send_armed", false)
+                .apply()
+
+            speak("WhatsApp খুলতে পারলাম না।")
+        }
+    }
+
+    private fun openApp(packageName: String, name: String) {
+
+        val launch = packageManager.getLaunchIntentForPackage(packageName)
+
+        if (launch != null) {
+            stage = "idle"
+            startActivity(launch)
+            speak("$name খুলছি।", false)
+        } else {
+            speak("$name পাওয়া যায়নি।")
+        }
+    }
+
     override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
         recognizer?.destroy()
         tts.stop()
         tts.shutdown()
